@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, emit } from "@tauri-apps/api/event";
 import CadViewer, { CadViewerHandle, FacePlaneInfo } from "./CadViewer";
 import { exportSTL, exportOBJ, exportGLTF, exportPLY, export3MF } from "./CadExporter";
 import SketchEditor, { SketchData, extractProfiles } from "./SketchEditor";
@@ -52,7 +52,11 @@ const DEFAULT_PROJECT: CadProject = {
   },
 };
 
-export default function CadPanel() {
+interface CadPanelProps {
+  externalSceneRef?: React.RefObject<CadViewerHandle | null>;
+}
+
+export default function CadPanel({ externalSceneRef }: CadPanelProps = {}) {
   const [project, setProject] = useState<CadProject>({ ...DEFAULT_PROJECT });
   const [genMode, setGenMode] = useState<GenMode>("prompt");
   const [prompt, setPrompt] = useState("");
@@ -81,6 +85,14 @@ export default function CadPanel() {
   const viewerRef = useRef<CadViewerHandle>(null);
 
   const [autoGenLabel, setAutoGenLabel] = useState<string | null>(null);
+
+  // Sync external scene ref for ManufacturingOrchestrator access
+  useEffect(() => {
+    if (externalSceneRef && 'current' in externalSceneRef) {
+      (externalSceneRef as React.MutableRefObject<CadViewerHandle | null>).current = viewerRef.current;
+    }
+  });
+
   // Keep a ref so the event listener always sees the current model without re-registering
   const selectedModelRef = useRef(selectedModel);
   useEffect(() => { selectedModelRef.current = selectedModel; }, [selectedModel]);
@@ -138,6 +150,54 @@ export default function CadPanel() {
     });
     return () => { unsub.then((fn) => fn()); };
   }, []); // register once — uses selectedModelRef for current model
+
+  // Auto-generate from geo model spec (real-world buildings from OSM data)
+  useEffect(() => {
+    const unsub = listen<{ geo_model: boolean; query: string; scale?: number }>(
+      "chat:geo-model-spec",
+      async (event) => {
+        const { query, scale } = event.payload;
+        if (!query) return;
+
+        setAutoGenLabel(`Fetching geo data for "${query}"…`);
+        setGenerating(true);
+        setGenError(null);
+
+        try {
+          const resp = await invoke<CadResponse>("generate_cad_from_geo", {
+            query,
+            model: selectedModelRef.current || null,
+            scale: scale || null,
+          });
+          if (resp.success) {
+            const data = JSON.parse(resp.json_output);
+            setProject({
+              name: data.name || query,
+              units: data.units || "mm",
+              operations: data.operations || [],
+              materials: { ...DEFAULT_PROJECT.materials, ...(data.materials || {}) },
+              metadata: data.metadata,
+            });
+            setHistory((prev) => [
+              { label: `Geo: ${query.slice(0, 35)}`, json: resp.json_output },
+              ...prev,
+            ].slice(0, 30));
+            setSelectedOp(null);
+            // Notify orchestrator that the geo model is ready
+            await emit("geo-model-ready", { query });
+          } else {
+            setGenError(resp.error || "Geo model generation failed");
+          }
+        } catch (err) {
+          setGenError(`Geo model error: ${err}`);
+        } finally {
+          setGenerating(false);
+          setAutoGenLabel(null);
+        }
+      }
+    );
+    return () => { unsub.then((fn) => fn()); };
+  }, []);
 
   const viewerJson = JSON.stringify(project);
 

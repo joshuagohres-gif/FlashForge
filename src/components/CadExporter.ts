@@ -34,6 +34,13 @@ function downloadBinary(data: ArrayBuffer | DataView | Uint8Array, filename: str
   downloadBlob(blob, filename);
 }
 
+// ── STL Binary (in-memory, no download) ──
+export function getSTLBinary(scene: THREE.Scene): Uint8Array {
+  const exporter = new STLExporter();
+  const result = exporter.parse(scene, { binary: true }) as DataView;
+  return new Uint8Array(result.buffer as ArrayBuffer);
+}
+
 // ── STL Export ──
 export function exportSTL(scene: THREE.Scene, filename = "model.stl") {
   const exporter = new STLExporter();

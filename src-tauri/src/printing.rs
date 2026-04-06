@@ -120,6 +120,7 @@ pub struct BambuPrintConfig {
     pub flow_cali: Option<bool>,
     pub vibration_cali: Option<bool>,
     pub use_ams: Option<bool>,
+    pub ams_mapping: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +129,29 @@ pub struct BambuControlConfig {
     pub access_code: String,
     pub serial_number: String,
     pub command: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct AmsTray {
+    pub id: u8,
+    pub tray_type: String,
+    pub tray_color: String,
+    pub tray_sub_brands: String,
+    pub tray_id_name: String,
+    pub nozzle_temp_min: u16,
+    pub nozzle_temp_max: u16,
+    pub bed_temp: u16,
+    pub remain: i8,
+    pub tag_uid: String,
+    pub k: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct AmsUnit {
+    pub id: u8,
+    pub temp: f64,
+    pub humidity: u8,
+    pub trays: Vec<AmsTray>,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,6 +166,11 @@ pub struct BambuStatus {
     pub remaining_time: Option<u32>,
     pub error: Option<String>,
     pub raw: Option<String>,
+    // AMS fields
+    pub ams_units: Vec<AmsUnit>,
+    pub ams_status: Option<u8>,
+    pub tray_now: Option<u8>,
+    pub vt_tray: Option<AmsTray>,
 }
 
 #[tauri::command]
@@ -390,21 +419,35 @@ pub async fn bambu_upload(config: BambuPrintConfig) -> Result<String, String> {
 #[tauri::command]
 pub async fn bambu_print(config: BambuPrintConfig) -> Result<String, String> {
     let topic = format!("device/{}/request", config.serial_number);
-    let payload = serde_json::json!({
-        "print": {
-            "sequence_id": "0",
-            "command": "project_file",
-            "param": "Metadata/plate_1.gcode",
-            "subtask_name": config.filename,
-            "url": format!("ftp:///{}", config.filename),
-            "bed_leveling": config.bed_leveling.unwrap_or(true),
-            "flow_cali": config.flow_cali.unwrap_or(true),
-            "vibration_cali": config.vibration_cali.unwrap_or(true),
-            "layer_inspect": false,
-            "use_ams": config.use_ams.unwrap_or(false),
-            "timelapse": false
-        }
+    let use_ams = config.use_ams.unwrap_or(false);
+    let mut print_obj = serde_json::json!({
+        "sequence_id": "0",
+        "command": "project_file",
+        "param": "Metadata/plate_1.gcode",
+        "subtask_name": config.filename,
+        "url": format!("ftp:///{}", config.filename),
+        "bed_leveling": config.bed_leveling.unwrap_or(true),
+        "flow_cali": config.flow_cali.unwrap_or(true),
+        "vibration_cali": config.vibration_cali.unwrap_or(true),
+        "layer_inspect": false,
+        "use_ams": use_ams,
+        "timelapse": false
     });
+
+    // Include AMS tray mapping when AMS is active
+    if use_ams {
+        if let Some(mapping) = &config.ams_mapping {
+            let ams_mapping: Vec<serde_json::Value> = mapping.iter()
+                .map(|tray_id| serde_json::json!(tray_id))
+                .collect();
+            print_obj.as_object_mut().unwrap().insert(
+                "ams_mapping".to_string(),
+                serde_json::Value::Array(ams_mapping),
+            );
+        }
+    }
+
+    let payload = serde_json::json!({ "print": print_obj });
 
     let output = Command::new("mosquitto_pub")
         .args([
@@ -465,6 +508,7 @@ pub async fn bambu_status(config: BambuConfig) -> Result<BambuStatus, String> {
             progress: None, layer: None, total_layers: None,
             nozzle_temp: None, bed_temp: None, remaining_time: None,
             error: Some("Could not connect to printer".into()), raw: None,
+            ams_units: Vec::new(), ams_status: None, tray_now: None, vt_tray: None,
         });
     }
 
@@ -472,6 +516,16 @@ pub async fn bambu_status(config: BambuConfig) -> Result<BambuStatus, String> {
     let parsed: serde_json::Value = serde_json::from_str(&msg).unwrap_or_default();
 
     let print_data = parsed.get("print").unwrap_or(&parsed);
+
+    // Parse AMS units and trays
+    let ams_units = parse_ams_units(print_data);
+    let ams_status = print_data.get("ams_status").and_then(|v| v.as_u64()).map(|v| v as u8);
+    let tray_now = print_data.get("ams").and_then(|a| a.get("tray_now"))
+        .and_then(|v| v.as_str().or_else(|| v.as_u64().map(|_| "")).and_then(|s| s.parse::<u8>().ok()))
+        .or_else(|| print_data.get("ams").and_then(|a| a.get("tray_now")).and_then(|v| v.as_u64()).map(|v| v as u8));
+
+    // Parse external/virtual tray
+    let vt_tray = print_data.get("vt_tray").and_then(|vt| parse_single_tray(vt, 254));
 
     Ok(BambuStatus {
         connected: true,
@@ -484,6 +538,10 @@ pub async fn bambu_status(config: BambuConfig) -> Result<BambuStatus, String> {
         remaining_time: print_data.get("mc_remaining_time").and_then(|v| v.as_u64()).map(|v| v as u32),
         error: None,
         raw: Some(msg),
+        ams_units,
+        ams_status,
+        tray_now,
+        vt_tray,
     })
 }
 
@@ -518,6 +576,126 @@ pub async fn bambu_control(config: BambuControlConfig) -> Result<String, String>
         Err(String::from_utf8_lossy(&output.stderr).to_string())
     }
 }
+
+// ─── AMS Parsing Helpers ─────────────────────────────────────────────────────
+
+fn parse_single_tray(tray_val: &serde_json::Value, fallback_id: u8) -> Option<AmsTray> {
+    if !tray_val.is_object() {
+        return None;
+    }
+    Some(AmsTray {
+        id: tray_val.get("id").and_then(|v| v.as_str().and_then(|s| s.parse().ok()))
+            .or_else(|| tray_val.get("id").and_then(|v| v.as_u64()).map(|v| v as u8))
+            .unwrap_or(fallback_id),
+        tray_type: tray_val.get("tray_type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        tray_color: tray_val.get("tray_color").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        tray_sub_brands: tray_val.get("tray_sub_brands").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        tray_id_name: tray_val.get("tray_id_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        nozzle_temp_min: tray_val.get("nozzle_temp_min").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        nozzle_temp_max: tray_val.get("nozzle_temp_max").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        bed_temp: tray_val.get("bed_temp").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        remain: tray_val.get("remain").and_then(|v| v.as_i64()).unwrap_or(-1) as i8,
+        tag_uid: tray_val.get("tag_uid").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        k: tray_val.get("k").and_then(|v| v.as_f64()).unwrap_or(0.0),
+    })
+}
+
+fn parse_ams_units(print_data: &serde_json::Value) -> Vec<AmsUnit> {
+    let mut units = Vec::new();
+    if let Some(ams_obj) = print_data.get("ams") {
+        if let Some(ams_arr) = ams_obj.get("ams").and_then(|a| a.as_array()) {
+            for unit_val in ams_arr {
+                let id = unit_val.get("id").and_then(|v| v.as_str().and_then(|s| s.parse().ok()))
+                    .or_else(|| unit_val.get("id").and_then(|v| v.as_u64()).map(|v| v as u8))
+                    .unwrap_or(0);
+                let temp = unit_val.get("temp").and_then(|v| v.as_f64())
+                    .or_else(|| unit_val.get("temp").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()))
+                    .unwrap_or(0.0);
+                let humidity = unit_val.get("humidity").and_then(|v| v.as_str().and_then(|s| s.parse().ok()))
+                    .or_else(|| unit_val.get("humidity").and_then(|v| v.as_u64()).map(|v| v as u8))
+                    .unwrap_or(0);
+
+                let mut trays = Vec::new();
+                if let Some(tray_arr) = unit_val.get("tray").and_then(|t| t.as_array()) {
+                    for tray_val in tray_arr {
+                        if let Some(tray) = parse_single_tray(tray_val, trays.len() as u8) {
+                            trays.push(tray);
+                        }
+                    }
+                }
+
+                units.push(AmsUnit { id, temp, humidity, trays });
+            }
+        }
+    }
+    units
+}
+
+// ─── AMS Filament Setting ────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct AmsFilamentConfig {
+    pub printer_ip: String,
+    pub access_code: String,
+    pub serial_number: String,
+    pub ams_id: u8,
+    pub tray_id: u8,
+    pub tray_type: String,
+    pub tray_color: String,
+    pub nozzle_temp_min: u16,
+    pub nozzle_temp_max: u16,
+}
+
+#[tauri::command]
+pub async fn bambu_ams_filament_setting(config: AmsFilamentConfig) -> Result<String, String> {
+    let topic = format!("device/{}/request", config.serial_number);
+    let payload = serde_json::json!({
+        "print": {
+            "sequence_id": "0",
+            "command": "ams_filament_setting",
+            "ams_id": config.ams_id,
+            "tray_id": config.tray_id,
+            "tray_type": config.tray_type,
+            "tray_color": config.tray_color,
+            "nozzle_temp_min": config.nozzle_temp_min,
+            "nozzle_temp_max": config.nozzle_temp_max,
+        }
+    });
+
+    let output = Command::new("mosquitto_pub")
+        .args([
+            "-h", &config.printer_ip,
+            "-p", "8883",
+            "-u", "bblp",
+            "-P", &config.access_code,
+            "-t", &topic,
+            "-m", &payload.to_string(),
+            "--cafile", "/dev/null",
+            "--insecure",
+            "--tls-version", "tlsv1.2",
+        ])
+        .output()
+        .map_err(|e| format!("MQTT error: {}", e))?;
+
+    if output.status.success() {
+        Ok(format!("Filament setting updated for AMS {} tray {}", config.ams_id, config.tray_id))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+// ─── Save STL to Temp ────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn save_stl_to_temp(data: Vec<u8>) -> Result<String, String> {
+    let temp_dir = std::env::temp_dir();
+    let filename = format!("flashforge-export-{}.stl", std::process::id());
+    let path = temp_dir.join(&filename);
+    std::fs::write(&path, &data).map_err(|e| format!("Failed to write temp STL: {}", e))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+// ─── Print Estimates ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
 pub struct PrintEstimate {

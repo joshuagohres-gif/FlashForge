@@ -1,10 +1,13 @@
 mod boards;
+mod builtin_cam;
+mod builtin_slicer;
 mod cad;
 mod circuits;
 mod claude_bridge;
 mod cnc;
 mod flasher;
 pub mod fpga_build;
+mod geo;
 mod inventory;
 mod modules;
 mod pcb;
@@ -43,6 +46,8 @@ pub fn run() {
             cad::list_cad_models,
             cad::read_cad_spec,
             cad::write_cad_spec,
+            cad::generate_cad_from_geo,
+            geo::fetch_building_geo,
             sourcing::source_components,
             fpga_build::detect_fpga_tools,
             fpga_build::build_fpga,
@@ -59,6 +64,10 @@ pub fn run() {
             printing::read_gcode_file,
             printing::save_print_profile,
             printing::load_print_profiles,
+            printing::save_stl_to_temp,
+            printing::bambu_ams_filament_setting,
+            builtin_slicer::builtin_slice_model,
+            builtin_cam::builtin_generate_toolpath,
             cnc::discover_cnc,
             cnc::cnc_status,
             cnc::cnc_send_command,

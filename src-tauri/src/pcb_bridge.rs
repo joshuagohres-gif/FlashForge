@@ -228,7 +228,7 @@ pub async fn send_pcb_message(
         message
     };
 
-    let mut cmd = Command::new("claude");
+    let mut cmd = crate::claude_bridge::make_claude_command();
     cmd.arg("-p")
         .arg(&message_with_context)
         .arg("--output-format")
@@ -242,7 +242,11 @@ pub async fn send_pcb_message(
         cmd.arg("--model").arg(&model);
     }
 
-    cmd.arg("--append-system-prompt").arg(&system_prompt);
+    // Write system prompt to temp file to avoid Windows arg length limits
+    let pcb_prompt_file = std::env::temp_dir().join("flashforge-pcb-system-prompt.txt");
+    let _ = std::fs::write(&pcb_prompt_file, &system_prompt);
+    cmd.arg("--append-system-prompt-file")
+        .arg(pcb_prompt_file.to_string_lossy().as_ref());
 
     if should_continue {
         cmd.arg("--continue");

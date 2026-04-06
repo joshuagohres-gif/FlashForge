@@ -5,6 +5,30 @@ use tauri::{Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+/// Build a `tokio::process::Command` for the `claude` CLI.
+/// On Windows, npm global installs create `.cmd` shims that must be run via
+/// `cmd.exe /C`. This function handles that transparently.
+pub fn make_claude_command() -> Command {
+    if cfg!(windows) {
+        // Find the .cmd shim path
+        let cmd_path = std::env::var("APPDATA")
+            .ok()
+            .map(|appdata| {
+                std::path::Path::new(&appdata)
+                    .join("npm")
+                    .join("claude.cmd")
+            })
+            .filter(|p| p.exists());
+
+        if let Some(path) = cmd_path {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/C").arg(path);
+            return cmd;
+        }
+    }
+    Command::new("claude")
+}
+
 pub struct BridgeState {
     pub model: Mutex<String>,
     pub working_dir: Mutex<String>,
@@ -42,6 +66,36 @@ fn build_system_prompt(working_dir: &str) -> String {
             "No flash tools detected.".to_string()
         } else {
             available.join("\n")
+        }
+    };
+
+    // Detect available slicers
+    let slicers_info = {
+        let slicers = crate::printing::detect_slicers();
+        let available: Vec<String> = slicers
+            .iter()
+            .filter(|s| s.available)
+            .map(|s| format!("- {} {}", s.name, s.version.as_deref().unwrap_or("")))
+            .collect();
+        if available.is_empty() {
+            "No external slicers detected. Built-in slicer available.".to_string()
+        } else {
+            format!("{}\n- Built-in slicer (fallback)", available.join("\n"))
+        }
+    };
+
+    // Detect available CAM tools
+    let cam_info = {
+        let cam_tools = crate::cnc::detect_cam_tools();
+        let available: Vec<String> = cam_tools
+            .iter()
+            .filter(|t| t.available)
+            .map(|t| format!("- {}", t.name))
+            .collect();
+        if available.is_empty() {
+            "No external CAM tools detected. Built-in CAM available.".to_string()
+        } else {
+            format!("{}\n- Built-in CAM (fallback)", available.join("\n"))
         }
     };
 
@@ -87,10 +141,12 @@ fn build_system_prompt(working_dir: &str) -> String {
     format!(
         r#"You are inside FlashForge, a firmware forge & flash desktop app. You have direct hardware access.
 
-Environment: working dir={working_dir}, Linux
+Environment: working dir={working_dir}
 Flash tools: {tools_info}
 FPGA tools: {fpga_tools_info}
 Serial ports: {ports_info}
+Slicers: {slicers_info}
+CAM tools: {cam_info}
 
 Workflow for MCU: generate firmware, compile, flash. If one USB port exists, flash to it after single user confirmation. Fix build errors automatically. Be direct.
 
@@ -150,7 +206,82 @@ CRITICAL — ENCLOSURE ACCESS: Every enclosed housing MUST be designed as two se
 - Front/back plate: removable face secured with screws
 Always explicitly include the join interface as features (screw bosses, snap clips, alignment pins, or hinge points). A sealed box with no way in is not acceptable.
 
-PCB SPEC (optional): If the user explicitly asks about production PCB layout, trace routing, or manufacturing-ready board design, also write flashforge-pcb.json to the project directory. The dedicated PCB tab is the primary tool for iterative PCB work."#
+PCB SPEC (optional): If the user explicitly asks about production PCB layout, trace routing, or manufacturing-ready board design, also write flashforge-pcb.json to the project directory. The dedicated PCB tab is the primary tool for iterative PCB work.
+
+MANUFACTURING SPEC — include when the user asks to print, slice, machine, mill, cut, or manufacture a part. This drives the automatic manufacturing pipeline. Output a JSON code block:
+{{
+  "manufacturing": true,
+  "target": "3d_printer" or "cnc",
+  "action": "plan" or "slice" or "slice_and_print" or "toolpath" or "toolpath_and_run",
+  "ams": {{
+    "use_ams": true/false,
+    "tray_mapping": [0],
+    "filaments": [
+      {{
+        "tray_id": 0,
+        "ams_id": 0,
+        "type": "PLA",
+        "color": "FFFFFFFF",
+        "brand": "Bambu Lab",
+        "nozzle_temp_min": 190,
+        "nozzle_temp_max": 230
+      }}
+    ]
+  }},
+  "slicer_params": {{
+    "layer_height": 0.2,
+    "infill": 20,
+    "infill_pattern": "cubic",
+    "wall_count": 3,
+    "nozzle_temp": 210,
+    "bed_temp": 60,
+    "filament": "PLA",
+    "support": false,
+    "support_type": "tree",
+    "print_speed": 80,
+    "adhesion_type": "skirt",
+    "fan_speed": 100
+  }},
+  "cam_params": {{
+    "tool_diameter": 3.175,
+    "feed_rate": 1500,
+    "spindle_speed": 18000,
+    "depth_per_pass": 2.0,
+    "stepover": 40,
+    "z_safe": 5.0,
+    "operation": "contour" or "pocket" or "profile"
+  }},
+  "planning": {{
+    "analysis": "Brief analysis of the model geometry, material choice, and why settings were chosen",
+    "warnings": ["Any concerns about printability or machining"],
+    "estimated_time": "2h 15m",
+    "estimated_filament_g": 45,
+    "estimated_cost": "$1.12",
+    "recommendations": ["Key decisions explained"]
+  }}
+}}
+
+MANUFACTURING WORKFLOW:
+1. When the user says "print this" or similar, FIRST use action="plan" — analyze the model, check AMS filaments, recommend optimal settings, and present a print plan. Include slicer_params and planning fields. Wait for user confirmation.
+2. When the user confirms ("go", "print", "start", "yes"), emit action="slice_and_print" with the agreed parameters. The app will automatically export the CAD model, slice it, upload to the printer, and start printing.
+3. If the user asks to just prepare/slice without printing, use action="slice".
+4. For CNC: same flow but with target="cnc" and cam_params instead of slicer_params.
+5. Always populate the "planning" section for plan/slice/slice_and_print actions.
+6. For Bambu printers with AMS: check which filaments are loaded and recommend the best match. Include tray_mapping in the ams section.
+7. If no external slicer is available (see Slicers list above), the built-in slicer will be used automatically.
+8. Choose optimal parameters based on part geometry — thin walls need slower speeds, overhangs >45° need support, functional parts need higher infill, etc.
+
+GEO MODEL SPEC — include when the user asks to generate, create, or model a real-world building, landmark, monument, or structure (e.g. "model the Empire State Building", "generate the Eiffel Tower"). Output a JSON code block:
+{{
+  "geo_model": true,
+  "query": "Empire State Building, New York",
+  "scale": 1.0
+}}
+- query: The building/landmark name with city, specific enough for geocoding.
+- scale: mm per real-world meter. 1.0 = 1:1000 scale (1mm per meter, default). 0.5 = half size. 2.0 = double.
+- The system will fetch the real footprint and height from OpenStreetMap, then generate a detailed CAD model using the actual building dimensions plus architectural details from your knowledge.
+- You can ALSO include a manufacturing spec in the same response if the user wants to print/machine the building.
+- For combined requests like "print a model of the Eiffel Tower in blue PLA": emit BOTH a geo_model spec AND a manufacturing spec with action="plan" that presents a print plan referencing the user's material request and AMS filament availability."#
     )
 }
 
@@ -165,7 +296,14 @@ pub async fn send_message(
     let should_continue = state.has_conversation.load(Ordering::Relaxed);
     let system_prompt = build_system_prompt(&working_dir);
 
-    let mut cmd = Command::new("claude");
+    // Write system prompt to a temp file to avoid Windows command-line length limits.
+    // The --append-system-prompt-file flag reads from a file instead of an arg.
+    let temp_dir = std::env::temp_dir();
+    let prompt_file = temp_dir.join("flashforge-system-prompt.txt");
+    std::fs::write(&prompt_file, &system_prompt)
+        .map_err(|e| format!("Failed to write system prompt file: {}", e))?;
+
+    let mut cmd = make_claude_command();
     cmd.arg("-p")
         .arg(&message)
         .arg("--output-format")
@@ -179,7 +317,8 @@ pub async fn send_message(
         cmd.arg("--model").arg(&model);
     }
 
-    cmd.arg("--append-system-prompt").arg(&system_prompt);
+    cmd.arg("--append-system-prompt-file")
+        .arg(prompt_file.to_string_lossy().as_ref());
 
     if should_continue {
         cmd.arg("--continue");
@@ -286,12 +425,19 @@ pub async fn send_message(
         }
     }
 
+    // Geo model spec — triggers real-world building model generation
+    // Check this BEFORE cad spec so we can skip the cad auto-gen when geo handles it
+    let has_geo_spec = extract_geo_model_spec_from_text(&full_text).is_some();
+
     // Same pattern for CAD spec (flashforge-cad-spec.json)
-    let cad_spec = extract_cad_spec_from_text(&full_text)
-        .or_else(|| crate::cad::read_cad_spec_file(&working_dir));
-    if let Some(spec) = cad_spec {
-        let _ = crate::cad::write_cad_spec_file(&working_dir, &spec);
-        let _ = app.emit("chat:cad-spec-updated", spec);
+    // Skip when a geo_model spec is present — geo generation handles the model
+    if !has_geo_spec {
+        let cad_spec = extract_cad_spec_from_text(&full_text)
+            .or_else(|| crate::cad::read_cad_spec_file(&working_dir));
+        if let Some(spec) = cad_spec {
+            let _ = crate::cad::write_cad_spec_file(&working_dir, &spec);
+            let _ = app.emit("chat:cad-spec-updated", spec);
+        }
     }
 
     // PCB spec (flashforge-pcb.json) — emitted when main chat explicitly generates one
@@ -305,6 +451,16 @@ pub async fn send_message(
             let _ = crate::pcb::write_pcb_spec_file(&working_dir, &spec_struct);
         }
         let _ = app.emit("chat:pcb-spec-updated", spec_val);
+    }
+
+    // Manufacturing spec — triggers the automatic print/CNC pipeline
+    if let Some(mfg_spec) = extract_manufacturing_spec_from_text(&full_text) {
+        let _ = app.emit("chat:manufacturing-spec", mfg_spec);
+    }
+
+    // Emit geo model spec (already detected above)
+    if let Some(geo_spec) = extract_geo_model_spec_from_text(&full_text) {
+        let _ = app.emit("chat:geo-model-spec", geo_spec);
     }
 
     let _ = app.emit("chat:turn-done", json!({}));
@@ -360,6 +516,62 @@ fn extract_circuit_spec_from_text(text: &str) -> Option<crate::circuits::Project
                 {
                     if spec.board.is_some() || !spec.modules.is_empty() {
                         return Some(spec);
+                    }
+                }
+            }
+            search = &content_area[end_pos + 3..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Scan the LLM response text for JSON code blocks that look like a manufacturing spec
+/// (contains "manufacturing": true).
+fn extract_manufacturing_spec_from_text(text: &str) -> Option<serde_json::Value> {
+    let mut search = text;
+    while let Some(fence_pos) = search.find("```") {
+        let after_fence = &search[fence_pos + 3..];
+        let content_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let content_area = &after_fence[content_start..];
+        if let Some(end_pos) = content_area.find("```") {
+            let candidate = content_area[..end_pos].trim();
+            if candidate.starts_with('{')
+                && candidate.contains("\"manufacturing\"")
+                && (candidate.contains("\"slicer_params\"") || candidate.contains("\"cam_params\""))
+            {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                    if val.get("manufacturing").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Some(val);
+                    }
+                }
+            }
+            search = &content_area[end_pos + 3..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Scan the LLM response text for JSON code blocks that look like a geo model spec
+/// (contains "geo_model": true and "query").
+fn extract_geo_model_spec_from_text(text: &str) -> Option<serde_json::Value> {
+    let mut search = text;
+    while let Some(fence_pos) = search.find("```") {
+        let after_fence = &search[fence_pos + 3..];
+        let content_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let content_area = &after_fence[content_start..];
+        if let Some(end_pos) = content_area.find("```") {
+            let candidate = content_area[..end_pos].trim();
+            if candidate.starts_with('{')
+                && candidate.contains("\"geo_model\"")
+                && candidate.contains("\"query\"")
+            {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                    if val.get("geo_model").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Some(val);
                     }
                 }
             }

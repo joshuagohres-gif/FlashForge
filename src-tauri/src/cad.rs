@@ -223,7 +223,7 @@ pub async fn generate_cad(prompt: String, model: Option<String>) -> Result<CadRe
 async fn generate_cad_claude(prompt: &str, model: &str) -> Result<CadResponse, String> {
     use tokio::io::AsyncWriteExt;
 
-    let mut cmd = tokio::process::Command::new("claude");
+    let mut cmd = crate::claude_bridge::make_claude_command();
     // Use "-p -" to read the prompt from stdin — avoids OS arg-length limits
     // and prevents the CLI from waiting on a TTY for interactive input.
     cmd.args(["-p", "-", "--output-format", "text", "--dangerously-skip-permissions"]);
@@ -434,6 +434,535 @@ pub fn list_cad_models() -> Vec<String> {
     }
 
     models
+}
+
+// ── Geo-Aware CAD Generation ─────────────────────────────────────────────────
+
+/// Convert GeoBuilding data into CAD operations JSON — no LLM round-trip.
+///
+/// CadViewer coordinate conventions:
+/// Famous landmark profiles — hand-crafted CAD operations for iconic buildings
+/// where OSM data is insufficient or the building has a distinctive shape that
+/// generic tiers can't capture.
+fn try_famous_building_profile(geo: &crate::geo::GeoBuilding) -> Option<serde_json::Value> {
+    let name_lower = geo.name.to_lowercase();
+
+    // Match on building name
+    let profile = if name_lower.contains("taipei 101") || name_lower.contains("台北101") {
+        Some(build_taipei_101())
+    } else if name_lower.contains("eiffel") {
+        Some(build_eiffel_tower())
+    } else if name_lower.contains("chrysler") && name_lower.contains("building") {
+        Some(build_chrysler_building())
+    } else if name_lower.contains("one world trade") || name_lower.contains("freedom tower") {
+        Some(build_one_wtc())
+    } else {
+        None
+    };
+
+    profile.map(|(ops, mats, height_m)| {
+        serde_json::json!({
+            "name": geo.name,
+            "units": "mm",
+            "operations": ops,
+            "materials": mats,
+            "metadata": {
+                "source": "FlashForge landmark profile",
+                "height_m": height_m.to_string(),
+                "location": format!("{:.4}, {:.4}", geo.lat, geo.lon)
+            }
+        })
+    })
+}
+
+/// Taipei 101: 508m, 8-segment pagoda tower + podium + spire
+fn build_taipei_101() -> (Vec<serde_json::Value>, serde_json::Value, f64) {
+    let mut ops = Vec::new();
+    let base_w = 60.0; // mm at 1:1000
+
+    // Podium (floors 1-5): wide base
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": base_w, "height": 25.0, "depth": base_w },
+        "material": "body",
+        "transform": { "position": [0, 12.5, 0] },
+        "visible": true
+    }));
+
+    // 8 pagoda segments (floors 6-90): each segment tapers inward
+    let segment_h = 42.0; // ~42mm each, 8 segments = 336mm
+    let mut y = 25.0;
+    for i in 0..8 {
+        let taper = 1.0 - (i as f64 * 0.035); // each segment slightly narrower
+        let w = 42.0 * taper;
+        // Each segment has a slight flare at the bottom (pagoda style)
+        ops.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": w + 2.0, "height": 3.0, "depth": w + 2.0 },
+            "material": "accent",
+            "transform": { "position": [0, y + 1.5, 0] },
+            "visible": true
+        }));
+        ops.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": w, "height": segment_h, "depth": w },
+            "material": "body",
+            "transform": { "position": [0, y + segment_h / 2.0, 0] },
+            "visible": true
+        }));
+        y += segment_h;
+    }
+
+    // Upper tower (floors 91-101)
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 22.0, "height": 50.0, "depth": 22.0 },
+        "material": "body",
+        "transform": { "position": [0, y + 25.0, 0] },
+        "visible": true
+    }));
+    y += 50.0;
+
+    // Spire: 60m = 60mm
+    ops.push(serde_json::json!({
+        "type": "cylinder",
+        "params": { "radiusTop": 0.3, "radiusBottom": 4.0, "height": 60.0 },
+        "material": "metal",
+        "transform": { "position": [0, y + 30.0, 0] },
+        "visible": true
+    }));
+
+    // Base plate
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 70.0, "height": 1.0, "depth": 70.0 },
+        "material": "base",
+        "transform": { "position": [0, -0.5, 0] },
+        "visible": true
+    }));
+
+    let mats = serde_json::json!({
+        "body": { "color": "#4a8faa", "metalness": 0.4, "roughness": 0.4, "opacity": 1.0 },
+        "accent": { "color": "#2a6080", "metalness": 0.5, "roughness": 0.3, "opacity": 1.0 },
+        "metal": { "color": "#cccccc", "metalness": 0.9, "roughness": 0.15, "opacity": 1.0 },
+        "base": { "color": "#3a3a3a", "metalness": 0.0, "roughness": 0.9, "opacity": 1.0 }
+    });
+
+    (ops, mats, 508.0)
+}
+
+/// Eiffel Tower: 330m, lattice approximated as tapered sections
+fn build_eiffel_tower() -> (Vec<serde_json::Value>, serde_json::Value, f64) {
+    let mut ops = Vec::new();
+
+    // 4 legs at the base (simplified as angled boxes)
+    let leg_spread = 50.0; // mm
+    let leg_h = 115.0; // first platform height
+    for &(dx, dz) in &[(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        ops.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": 8.0, "height": leg_h, "depth": 8.0 },
+            "material": "body",
+            "transform": { "position": [dx * leg_spread / 2.0 * 0.5, leg_h / 2.0, dz * leg_spread / 2.0 * 0.5] },
+            "visible": true
+        }));
+    }
+
+    // First platform
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 45.0, "height": 4.0, "depth": 45.0 },
+        "material": "body",
+        "transform": { "position": [0, 115.0, 0] },
+        "visible": true
+    }));
+
+    // Middle section (tapered)
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 28.0, "height": 50.0, "depth": 28.0 },
+        "material": "body",
+        "transform": { "position": [0, 141.0, 0] },
+        "visible": true
+    }));
+
+    // Second platform
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 22.0, "height": 3.0, "depth": 22.0 },
+        "material": "body",
+        "transform": { "position": [0, 167.5, 0] },
+        "visible": true
+    }));
+
+    // Upper section
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 12.0, "height": 100.0, "depth": 12.0 },
+        "material": "body",
+        "transform": { "position": [0, 220.0, 0] },
+        "visible": true
+    }));
+
+    // Top platform + antenna
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 8.0, "height": 3.0, "depth": 8.0 },
+        "material": "body",
+        "transform": { "position": [0, 271.5, 0] },
+        "visible": true
+    }));
+    ops.push(serde_json::json!({
+        "type": "cylinder",
+        "params": { "radiusTop": 0.2, "radiusBottom": 2.0, "height": 57.0 },
+        "material": "metal",
+        "transform": { "position": [0, 301.5, 0] },
+        "visible": true
+    }));
+
+    // Base plate
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 60.0, "height": 1.0, "depth": 60.0 },
+        "material": "base",
+        "transform": { "position": [0, -0.5, 0] },
+        "visible": true
+    }));
+
+    let mats = serde_json::json!({
+        "body": { "color": "#6b5c4a", "metalness": 0.6, "roughness": 0.5, "opacity": 1.0 },
+        "metal": { "color": "#888888", "metalness": 0.8, "roughness": 0.3, "opacity": 1.0 },
+        "base": { "color": "#3a3a3a", "metalness": 0.0, "roughness": 0.9, "opacity": 1.0 }
+    });
+
+    (ops, mats, 330.0)
+}
+
+/// Chrysler Building: 319m, art deco crown with triangular windows + eagle gargoyles
+fn build_chrysler_building() -> (Vec<serde_json::Value>, serde_json::Value, f64) {
+    let mut ops = Vec::new();
+
+    // Base (floors 1-30)
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 60.0, "height": 120.0, "depth": 40.0 },
+        "material": "body",
+        "transform": { "position": [0, 60.0, 0] },
+        "visible": true
+    }));
+    // Setback (floors 31-60)
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 38.0, "height": 100.0, "depth": 28.0 },
+        "material": "body",
+        "transform": { "position": [0, 170.0, 0] },
+        "visible": true
+    }));
+    // Crown section — 7 stacked arches getting narrower
+    let mut y = 220.0;
+    for i in 0..7 {
+        let w = 26.0 - i as f64 * 3.0;
+        let h = 8.0;
+        ops.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": w, "height": h, "depth": w },
+            "material": "crown",
+            "transform": { "position": [0, y + h / 2.0, 0] },
+            "visible": true
+        }));
+        y += h;
+    }
+    // Spire
+    ops.push(serde_json::json!({
+        "type": "cylinder",
+        "params": { "radiusTop": 0.2, "radiusBottom": 3.0, "height": 43.0 },
+        "material": "metal",
+        "transform": { "position": [0, y + 21.5, 0] },
+        "visible": true
+    }));
+    // Base plate
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 65.0, "height": 1.0, "depth": 45.0 },
+        "material": "base",
+        "transform": { "position": [0, -0.5, 0] },
+        "visible": true
+    }));
+
+    let mats = serde_json::json!({
+        "body": { "color": "#d4c9a8", "metalness": 0.1, "roughness": 0.7, "opacity": 1.0 },
+        "crown": { "color": "#c0c0c0", "metalness": 0.8, "roughness": 0.2, "opacity": 1.0 },
+        "metal": { "color": "#e0e0e0", "metalness": 0.9, "roughness": 0.15, "opacity": 1.0 },
+        "base": { "color": "#3a3a3a", "metalness": 0.0, "roughness": 0.9, "opacity": 1.0 }
+    });
+
+    (ops, mats, 319.0)
+}
+
+/// One World Trade Center: 541m, tapered square twisted 45°
+fn build_one_wtc() -> (Vec<serde_json::Value>, serde_json::Value, f64) {
+    let mut ops = Vec::new();
+
+    // Podium base
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 63.0, "height": 60.0, "depth": 63.0 },
+        "material": "body",
+        "transform": { "position": [0, 30.0, 0] },
+        "visible": true
+    }));
+    // Main tower — tapers from 63m base to ~45m at top
+    // Approximate with 4 sections
+    let sections = [(63.0, 120.0), (56.0, 120.0), (50.0, 120.0), (45.0, 61.0)];
+    let mut y = 60.0;
+    for &(w, h) in &sections {
+        ops.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": w, "height": h, "depth": w },
+            "material": "glass",
+            "transform": { "position": [0, y + h / 2.0, 0] },
+            "visible": true
+        }));
+        y += h;
+    }
+    // Antenna/spire
+    ops.push(serde_json::json!({
+        "type": "cylinder",
+        "params": { "radiusTop": 0.3, "radiusBottom": 3.0, "height": 60.0 },
+        "material": "metal",
+        "transform": { "position": [0, y + 30.0, 0] },
+        "visible": true
+    }));
+    // Base plate
+    ops.push(serde_json::json!({
+        "type": "box",
+        "params": { "width": 70.0, "height": 1.0, "depth": 70.0 },
+        "material": "base",
+        "transform": { "position": [0, -0.5, 0] },
+        "visible": true
+    }));
+
+    let mats = serde_json::json!({
+        "body": { "color": "#e0e0e0", "metalness": 0.1, "roughness": 0.6, "opacity": 1.0 },
+        "glass": { "color": "#8ab4d0", "metalness": 0.5, "roughness": 0.1, "opacity": 0.9 },
+        "metal": { "color": "#cccccc", "metalness": 0.9, "roughness": 0.2, "opacity": 1.0 },
+        "base": { "color": "#3a3a3a", "metalness": 0.0, "roughness": 0.9, "opacity": 1.0 }
+    });
+
+    (ops, mats, 541.0)
+}
+
+///   - `box`: {width, height, depth} — Y-up, centered at origin
+///   - `cylinder`/`cone`: {radiusTop, radiusBottom, height} — Y-up, centered
+///   - `extrude`: profile in XY, extrudes along +Z → needs -90° X rotation for Y-up
+fn geo_to_cad_json(geo: &crate::geo::GeoBuilding) -> serde_json::Value {
+    // Check for a known landmark profile first
+    if let Some(result) = try_famous_building_profile(geo) {
+        return result;
+    }
+
+    let mut operations = Vec::new();
+    let total_height = geo.height.unwrap_or_else(|| {
+        geo.levels.map(|l| l as f64 * 3.5).unwrap_or(50.0)
+    });
+    let levels = geo.levels.unwrap_or((total_height / 3.5).round() as u32);
+    let is_tall = levels > 20;
+
+    // Read building color from OSM tag, or default
+    let body_color = geo.raw_tags.get("building:colour")
+        .map(|c| color_name_to_hex(c))
+        .unwrap_or_else(|| "#b8a088".to_string());
+
+    if !geo.footprint.is_empty() {
+        // Center the footprint at origin
+        let cx: f64 = geo.footprint.iter().map(|p| p[0]).sum::<f64>() / geo.footprint.len() as f64;
+        let cy: f64 = geo.footprint.iter().map(|p| p[1]).sum::<f64>() / geo.footprint.len() as f64;
+
+        let centered: Vec<[f64; 2]> = geo.footprint.iter()
+            .map(|p| [p[0] - cx, p[1] - cy])
+            .collect();
+
+        // Compute bounding box
+        let min_x = centered.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let max_x = centered.iter().map(|p| p[0]).fold(f64::MIN, f64::max);
+        let min_z = centered.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        let max_z = centered.iter().map(|p| p[1]).fold(f64::MIN, f64::max);
+        let width = max_x - min_x;
+        let depth = max_z - min_z;
+
+        if is_tall {
+            // ── Tall building: tiered setback silhouette ──
+            // Each tier is a box centered at its Y midpoint. No thin decorative
+            // elements that cause z-fighting.
+            let tiers: Vec<(f64, f64)> = if levels > 80 {
+                vec![
+                    (0.35, 1.0),   // base: full footprint
+                    (0.25, 0.70),  // middle setback
+                    (0.18, 0.45),  // upper tower
+                    (0.12, 0.25),  // narrow tower
+                    (0.10, 0.0),   // 0.0 = spire marker
+                ]
+            } else if levels > 40 {
+                vec![(0.45, 1.0), (0.30, 0.65), (0.25, 0.35)]
+            } else {
+                vec![(0.60, 1.0), (0.40, 0.60)]
+            };
+
+            let mut y_base = 0.0_f64;
+            for &(h_frac, w_frac) in &tiers {
+                let tier_h = total_height * h_frac;
+                if w_frac <= 0.0 {
+                    // Spire: tapered cylinder
+                    let r = width.min(depth) * 0.06;
+                    operations.push(serde_json::json!({
+                        "type": "cylinder",
+                        "params": {
+                            "radiusTop": 0.15,
+                            "radiusBottom": r,
+                            "height": tier_h
+                        },
+                        "material": "metal",
+                        "transform": { "position": [0, y_base + tier_h / 2.0, 0] },
+                        "visible": true
+                    }));
+                } else {
+                    operations.push(serde_json::json!({
+                        "type": "box",
+                        "params": { "width": width * w_frac, "height": tier_h, "depth": depth * w_frac },
+                        "material": "body",
+                        "transform": { "position": [0, y_base + tier_h / 2.0, 0] },
+                        "visible": true
+                    }));
+                }
+                y_base += tier_h;
+            }
+        } else {
+            // ── Short/medium building: single extrusion from footprint ���─
+            let profile: Vec<Vec<f64>> = centered.iter().map(|p| vec![p[0], p[1]]).collect();
+            operations.push(serde_json::json!({
+                "type": "extrude",
+                "params": { "profile": profile, "height": total_height },
+                "material": "body",
+                "transform": {
+                    "position": [0, 0, 0],
+                    "rotation": { "axis": [1, 0, 0], "angle": -90 }
+                },
+                "visible": true
+            }));
+
+            // Roof only for distinctive shapes
+            match geo.roof_shape.as_deref() {
+                Some("dome") => {
+                    operations.push(serde_json::json!({
+                        "type": "sphere",
+                        "params": { "radius": width.min(depth) / 2.0 },
+                        "material": "body",
+                        "transform": { "position": [0, total_height, 0] },
+                        "visible": true
+                    }));
+                }
+                Some("pyramidal") | Some("pyramid") => {
+                    operations.push(serde_json::json!({
+                        "type": "cone",
+                        "params": {
+                            "radiusBottom": width.min(depth) / 2.0,
+                            "radiusTop": 0.0,
+                            "height": total_height * 0.15
+                        },
+                        "material": "body",
+                        "transform": { "position": [0, total_height + total_height * 0.075, 0] },
+                        "visible": true
+                    }));
+                }
+                _ => {} // flat roof - no extra geometry
+            }
+        }
+
+        // Base plate
+        operations.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": width + 4.0, "height": 1.0, "depth": depth + 4.0 },
+            "material": "base",
+            "transform": { "position": [0, -0.5, 0] },
+            "visible": true
+        }));
+    } else {
+        // No footprint - simple box
+        operations.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": 20.0, "height": total_height, "depth": 20.0 },
+            "material": "body",
+            "transform": { "position": [0, total_height / 2.0, 0] },
+            "visible": true
+        }));
+        operations.push(serde_json::json!({
+            "type": "box",
+            "params": { "width": 24.0, "height": 1.0, "depth": 24.0 },
+            "material": "base",
+            "transform": { "position": [0, -0.5, 0] },
+            "visible": true
+        }));
+    }
+
+    serde_json::json!({
+        "name": geo.name,
+        "units": "mm",
+        "operations": operations,
+        "materials": {
+            "body": { "color": body_color, "metalness": 0.15, "roughness": 0.65, "opacity": 1.0 },
+            "base": { "color": "#3a3a3a", "metalness": 0.0, "roughness": 0.9, "opacity": 1.0 },
+            "metal": { "color": "#b0b0b0", "metalness": 0.9, "roughness": 0.2, "opacity": 1.0 }
+        },
+        "metadata": {
+            "source": "OpenStreetMap",
+            "building_levels": geo.levels,
+            "height_m": geo.raw_tags.get("height").cloned(),
+            "architecture": geo.raw_tags.get("building:architecture").cloned(),
+            "location": format!("{:.4}, {:.4}", geo.lat, geo.lon)
+        }
+    })
+}
+
+/// Convert common color names to hex (OSM building:colour values)
+fn color_name_to_hex(color: &str) -> String {
+    match color.to_lowercase().as_str() {
+        "beige" => "#c8b898".to_string(),
+        "white" => "#f0f0f0".to_string(),
+        "grey" | "gray" => "#999999".to_string(),
+        "brown" => "#8b6914".to_string(),
+        "red" => "#b03030".to_string(),
+        "yellow" => "#d4b030".to_string(),
+        "cream" => "#fffdd0".to_string(),
+        "sandstone" => "#c2b280".to_string(),
+        "brick" => "#a0522d".to_string(),
+        "limestone" => "#d4c9a8".to_string(),
+        "glass" => "#88bbdd".to_string(),
+        s if s.starts_with('#') => s.to_string(),
+        _ => "#b8a088".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn generate_cad_from_geo(
+    query: String,
+    _model: Option<String>,
+    scale: Option<f64>,
+) -> Result<CadResponse, String> {
+    let scale_val = scale.unwrap_or(1.0);
+
+    // Fetch geographic data from OSM
+    let geo = crate::geo::fetch_building_geo(query.clone(), Some(scale_val)).await?;
+
+    // Directly convert geo data to CAD operations — no LLM round-trip needed
+    let cad_json = geo_to_cad_json(&geo);
+    let json_output = serde_json::to_string_pretty(&cad_json)
+        .map_err(|e| format!("JSON serialize error: {}", e))?;
+
+    Ok(CadResponse {
+        success: true,
+        json_output,
+        error: None,
+    })
 }
 
 /// Extract JSON from text that might contain markdown code fences or trailing prose.
